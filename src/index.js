@@ -36,6 +36,8 @@ document.getElementById('go').onclick=async()=>{
 };
 </script></body></html>`;
 
+const DRAFT_PREFIX = "📝 ЧЕРНОВИК ДЛЯ КАНАЛА\n\n";
+
 async function telegram(env, method, payload) {
   const response = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
     method: "POST",
@@ -47,8 +49,8 @@ async function telegram(env, method, payload) {
   return data.result;
 }
 
-async function sendMessage(env, chatId, text) {
-  return telegram(env, "sendMessage", { chat_id: chatId, text });
+async function sendMessage(env, chatId, text, extra = {}) {
+  return telegram(env, "sendMessage", { chat_id: chatId, text, ...extra });
 }
 
 function commandOf(text = "") {
@@ -56,7 +58,83 @@ function commandOf(text = "") {
   return first.split("@", 1)[0].toLowerCase();
 }
 
+function isEditor(user, env) {
+  return Boolean(env.ADMIN_ID) && String(user?.id) === String(env.ADMIN_ID);
+}
+
+async function answerCallback(env, callbackId, text, showAlert = false) {
+  return telegram(env, "answerCallbackQuery", {
+    callback_query_id: callbackId,
+    text,
+    show_alert: showAlert,
+  });
+}
+
+async function editCallbackMessage(env, chatId, messageId, text) {
+  return telegram(env, "editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    text,
+    reply_markup: { inline_keyboard: [] },
+  });
+}
+
+async function handleCallback(update, env) {
+  const query = update.callback_query;
+  const message = query?.message;
+  if (!query || !message) return;
+
+  if (!isEditor(query.from, env) || String(message.chat.id) !== String(env.ADMIN_ID) || message.chat.type !== "private") {
+    await answerCallback(env, query.id, "Нет доступа к редакторским кнопкам.", true);
+    return;
+  }
+
+  if (typeof message.text !== "string" || !message.text.startsWith(DRAFT_PREFIX)) {
+    await answerCallback(env, query.id, "Этот черновик уже обработан или недействителен.", true);
+    return;
+  }
+
+  const draft = message.text.slice(DRAFT_PREFIX.length).trim();
+  if (!draft) {
+    await answerCallback(env, query.id, "Текст черновика пуст.", true);
+    return;
+  }
+
+  if (query.data === "draft_reject") {
+    await editCallbackMessage(env, message.chat.id, message.message_id, "❌ Черновик отклонён. В канал ничего не опубликовано.");
+    await answerCallback(env, query.id, "Черновик отклонён.");
+    return;
+  }
+
+  if (query.data !== "draft_approve") {
+    await answerCallback(env, query.id, "Неизвестное действие.", true);
+    return;
+  }
+
+  if (!env.CHANNEL_ID) {
+    await answerCallback(env, query.id, "Не настроен CHANNEL_ID в Cloudflare.", true);
+    return;
+  }
+
+  // Remove the buttons before publishing to prevent accidental double publication.
+  await editCallbackMessage(env, message.chat.id, message.message_id, "⏳ Одобрено. Выполняю публикацию в канал…");
+  try {
+    await sendMessage(env, env.CHANNEL_ID, draft);
+    await editCallbackMessage(env, message.chat.id, message.message_id, "✅ Опубликовано в канале «Горизонт событий».");
+    await answerCallback(env, query.id, "Опубликовано!");
+  } catch (error) {
+    const safeError = String(error?.message || "неизвестная ошибка").slice(0, 250);
+    await editCallbackMessage(env, message.chat.id, message.message_id, `⚠️ Не удалось опубликовать: ${safeError}\n\nОтправь черновик повторно командой /draft.`);
+    await answerCallback(env, query.id, "Публикация не выполнена.", true);
+  }
+}
+
 async function handleUpdate(update, env) {
+  if (update.callback_query) {
+    await handleCallback(update, env);
+    return;
+  }
+
   const message = update.message;
   if (!message) return;
 
@@ -74,14 +152,40 @@ async function handleUpdate(update, env) {
 
   const text = message.text || "";
   const command = commandOf(text);
+
   if (command === "/start") {
     await sendMessage(env, message.chat.id,
       "🚀 Я NOSTROMO — хранитель Горизонта событий.\n\nРад видеть тебя! Используй /help для списка команд.");
   } else if (command === "/help") {
     await sendMessage(env, message.chat.id,
-      "🌌 Команды NOSTROMO:\n/start — приветствие\n/help — помощь\n/rules — правила сообщества");
+      "🌌 Команды NOSTROMO:\n/start — приветствие\n/help — помощь\n/rules — правила сообщества\n/id — показать твой Telegram ID\n/draft — отправить черновик редактору на согласование (только для редактора).");
   } else if (command === "/rules") {
     await sendMessage(env, message.chat.id, RULES);
+  } else if (command === "/id") {
+    await sendMessage(env, message.chat.id, `Твой Telegram ID: ${message.from.id}`);
+  } else if (command === "/draft") {
+    if (!isEditor(message.from, env)) {
+      await sendMessage(env, message.chat.id, "⛔ Команда /draft доступна только редактору канала.");
+      return;
+    }
+    const draft = text.replace(/^\/draft(?:@\w+)?\s*/i, "").trim();
+    if (!draft) {
+      await sendMessage(env, message.chat.id,
+        "Отправь команду /draft, а после неё — текст публикации.\n\nПример:\n/draft\nЗаголовок и текст будущего поста");
+      return;
+    }
+    if (draft.length > 3900) {
+      await sendMessage(env, message.chat.id, "⚠️ Черновик слишком длинный. Максимум — 3900 символов за один пост.");
+      return;
+    }
+    await sendMessage(env, message.chat.id, DRAFT_PREFIX + draft, {
+      reply_markup: {
+        inline_keyboard: [[
+          { text: "✅ Одобрить и опубликовать", callback_data: "draft_approve" },
+          { text: "❌ Отклонить", callback_data: "draft_reject" },
+        ]],
+      },
+    });
   }
 }
 
@@ -109,7 +213,7 @@ export default {
         await telegram(env, "setWebhook", {
           url: webhookUrl,
           secret_token: env.WEBHOOK_SECRET,
-          allowed_updates: ["message"],
+          allowed_updates: ["message", "callback_query"],
           drop_pending_updates: false,
         });
         return new Response("Готово! Telegram webhook подключён. Теперь отправь боту /start.", {
